@@ -1,6 +1,6 @@
-# Razorpay Payments: cards, Google Pay, Apple Pay and UPI
+# Razorpay Payment Integration
 
-A small, production-shaped Razorpay integration in **TypeScript**: an Express API
+Cards, Google Pay, Apple Pay and UPI through Razorpay: a small, production-shaped integration in **TypeScript**: an Express API
 and a React (Vite) checkout page. It shows the parts that matter in a real
 payment integration:
 

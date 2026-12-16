@@ -1,5 +1,5 @@
 {
-  "name": "razorpay-payments",
+  "name": "razorpay-payment-integration",
   "version": "1.0.0",
   "private": true,
   "description": "Razorpay test-mode checkout demo: cards, Google Pay, Apple Pay and UPI with server-side order creation, signature verification and idempotent webhooks.",
