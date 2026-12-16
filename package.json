@@ -1,0 +1,24 @@
+{
+  "name": "razorpay-payments",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Razorpay test-mode checkout demo: cards, Google Pay, Apple Pay and UPI with server-side order creation, signature verification and idempotent webhooks.",
+  "license": "MIT",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,magenta \"npm run dev -w server\" \"npm run dev -w web\"",
+    "build": "npm run build -w server && npm run build -w web",
+    "start": "npm run start -w server",
+    "test": "npm test -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}

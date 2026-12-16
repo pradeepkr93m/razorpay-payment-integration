@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+
+# Secrets: only the .env.example templates are committed
+.env
+.env.*
+!.env.example
+
+# Merchant-specific Apple Pay domain-association file
+server/well-known/*
+!server/well-known/.gitkeep
