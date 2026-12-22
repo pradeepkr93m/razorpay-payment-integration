@@ -43,3 +43,26 @@ export function verifyWebhookSignature(
   const expected = hmacSha256Hex(rawBody, webhookSecret);
   return safeEqualHex(expected, signature);
 }
+
+export interface SubscriptionSignatureInput {
+  paymentId: string;
+  /** The subscription id your server created and stored. */
+  subscriptionId: string;
+  signature: string;
+  keySecret: string;
+}
+
+/**
+ * Subscription checkout check. The payment id comes first, unlike for orders:
+ * signature === HMAC_SHA256(`${razorpay_payment_id}|${subscription_id}`, key_secret)
+ */
+export function verifySubscriptionSignature({
+  paymentId,
+  subscriptionId,
+  signature,
+  keySecret,
+}: SubscriptionSignatureInput): boolean {
+  if (!paymentId || !subscriptionId || !signature || !keySecret) return false;
+  const expected = hmacSha256Hex(`${paymentId}|${subscriptionId}`, keySecret);
+  return safeEqualHex(expected, signature);
+}

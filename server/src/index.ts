@@ -15,10 +15,15 @@ const app = createApp({ config, store, gateway, ...defaultPaths });
 const server = app.listen(config.port, () => {
   console.info(`API listening on http://localhost:${config.port} (store: ${store.kind}, mode: test)`);
   if (!gateway) {
-    console.warn('Razorpay test keys missing: copy server/.env.example to server/.env and fill them in.');
+    console.error(
+      `Payment provider misconfigured, missing: ${config.razorpay.missing.join(', ')}. Set them in server/.env (see server/.env.example); payment routes answer 500 until then.`,
+    );
   }
   if (!config.razorpay.webhookSecret) {
-    console.warn('RAZORPAY_WEBHOOK_SECRET missing: /api/webhooks/razorpay will answer 503.');
+    console.warn('RAZORPAY_WEBHOOK_SECRET missing: /api/webhooks/razorpay will answer 500.');
+  }
+  if (!config.razorpay.planId) {
+    console.warn('RAZORPAY_PLAN_ID missing: subscriptions are off. Create one with: npm run plan:create -w server');
   }
 });
 
