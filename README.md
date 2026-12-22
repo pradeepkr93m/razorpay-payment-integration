@@ -15,6 +15,8 @@ payment integration:
 - **Method-first checkout.** The customer picks Card, Google Pay, Apple Pay or
   UPI (QR / intent / UPI ID) and Razorpay Checkout opens on that method through
   `config.display` blocks.
+- **Subscriptions.** A monthly plan with mandate authorisation, recurring charges
+  reconciled by webhook, and access that follows the subscription's status.
 - **Success, failure and cancelled states**, plus a live "webhook confirmed"
   indicator on the success screen.
 
@@ -23,8 +25,11 @@ payment integration:
 
 ```
 web/     React 19 + Vite checkout page (loads checkout.js on demand)
-server/  Express 5 API: orders, verification, webhooks; memory or MongoDB store
+server/  Express 5 API: orders, subscriptions, verification, webhooks; memory or MongoDB store
+mobile/  React Native (Expo) app using the same API; installed separately
 ```
+
+For the Android and iOS app, see [mobile/README.md](mobile/README.md).
 
 ## Quick start
 
@@ -46,6 +51,7 @@ keys are missing; the Pay button stays disabled.
 | `RAZORPAY_KEY_ID` | Dashboard, **Test Mode**, Account & Settings → API Keys (`rzp_test_…`) |
 | `RAZORPAY_KEY_SECRET` | Shown once when you generate the test key |
 | `RAZORPAY_WEBHOOK_SECRET` | The secret you type when adding a webhook (it is *not* the key secret) |
+| `RAZORPAY_PLAN_ID` | Optional, for subscriptions. Printed by `npm run plan:create -w server` |
 | `MONGODB_URI` | Optional. Without it, orders live in memory and reset on restart |
 
 `.env` files are gitignored; only `server/.env.example` is committed. The key
@@ -58,6 +64,7 @@ public key id and nothing else.
 | --- | --- |
 | `npm run dev` | API (tsx watch) and Vite dev server together |
 | `npm test` | Vitest: signature unit tests and API tests (orders, verify, webhooks) |
+| `npm run plan:create -w server` | Creates the monthly plan in Razorpay, once (see Subscriptions) |
 | `npm run typecheck` | `tsc --noEmit` for both packages |
 | `npm run build` then `npm start` | Builds both; the API then also serves `web/dist` on :4000 |
 
@@ -149,6 +156,49 @@ curl -s localhost:4000/api/webhooks/razorpay -H 'content-type: application/json'
 
 Send it twice: the second reply is `{"status":"duplicate"}`.
 
+## Subscriptions
+
+A ₹499 monthly plan for 12 months, defined in `server/src/catalog.ts`.
+
+1. Subscriptions must be enabled on the Razorpay account, in test mode too. If
+   not, Razorpay answers "The requested URL was not found".
+2. Create the plan once and put the printed `RAZORPAY_PLAN_ID` in `server/.env`:
+   `npm run plan:create -w server`. Plans cannot be edited, so a price change
+   needs a new plan.
+3. Add these events to the webhook from the section above:
+   `subscription.authenticated`, `.activated`, `.charged`, `.pending`, `.halted`,
+   `.completed`, `.updated`, `.paused`, `.resumed`, `.cancelled`.
+4. Restart the server. The checkout page now offers the plan.
+
+The customer authorises the mandate in Checkout, or on Razorpay's page at the
+returned `short_url`. Razorpay is asked to notify the customer
+(`customer_notify`), but this demo collects no phone or email, so do not rely on
+that message: use the link shown on the page.
+
+| Status | Access |
+| --- | --- |
+| `created`, `authenticated` | No, waiting for the first cycle |
+| `active` | Yes |
+| `pending` | Yes, Razorpay is retrying a failed charge |
+| `halted`, `paused`, `cancelled` | No |
+| `completed` | Until the end of the last paid cycle |
+
+- A verified checkout signature only sets `authenticated`. Only webhooks make a
+  subscription `active` or count a payment, so without a public webhook URL it
+  stays at `authenticated`.
+- Each charge counts once, by payment id. Late or out-of-order events do not
+  change a newer status, and finished subscriptions never reopen.
+- The authorisation link may not send a signature back. The
+  `subscription.authenticated` webhook covers that path.
+- There is no login here, so there are no cancel, pause or resume routes: anyone
+  with a subscription id could call them. Use the Dashboard.
+
+**Testing.** Authorise with Visa `4718 6091 0820 4366`, any future expiry and any
+CVV. To avoid waiting a month, open the subscription in the Dashboard and use
+"Charge this now", which can simulate a success or a failure. Razorpay allows
+this within three days of authorisation. Four failures in a row halt it.
+[Current test details](https://razorpay.com/docs/payments/subscriptions/test/).
+
 ## API
 
 | Route | Purpose |
@@ -157,7 +207,22 @@ Send it twice: the second reply is `{"status":"duplicate"}`.
 | `POST /api/orders` `{ productId }` | Creates a Razorpay order at the server's price (rate limited) |
 | `POST /api/payments/verify` | Verifies the Checkout signature and marks the order paid |
 | `GET /api/orders/:orderId` | Order status, including whether a webhook confirmed it |
-| `POST /api/webhooks/razorpay` | Signed, idempotent webhook receiver |
+| `GET /api/order-status/:orderId` | Asks Razorpay for the order's payments, for when the browser closed early (read-only, rate limited) |
+| `POST /api/create-subscription` `{ totalCount?, startAt?, expireBy? }` | Creates a subscription to the configured plan (times in Unix seconds) |
+| `POST /api/verify-subscription` | Verifies the mandate signature and marks the subscription authenticated |
+| `GET /api/subscriptions/:subscriptionId` | Status, payments so far and whether the customer has access |
+| `POST /api/webhooks/razorpay` | Signed, idempotent webhook receiver for payments and subscriptions |
+
+When Razorpay cannot take the request, the payment routes answer:
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Razorpay found the request invalid; `error` is its description |
+| `500` | Keys or plan id missing or rejected: `payment provider misconfigured` (the log names the variable) |
+| `502` | Razorpay refused the request or sent an unexpected response |
+| `503` | Razorpay timed out, was unreachable, returned 5xx (after two retries with backoff) or rate limited the request |
+
+Trying again after a failed or closed checkout reuses the same Razorpay order.
 
 ## Security notes
 
@@ -167,8 +232,8 @@ Send it twice: the second reply is `{"status":"duplicate"}`.
 - Verification signs the order id from the server's store, not the browser's.
 - Constant-time comparisons (`crypto.timingSafeEqual`) for both signatures.
 - Helmet with a CSP that only allows Razorpay's checkout hosts, JSON bodies
-  capped at 16 KB, generic error messages (gateway errors are logged, not
-  returned).
+  capped at 16 KB, generic error messages (of Razorpay's errors, only the
+  description of a 400 is returned; the rest are logged).
 
 ## Going live
 

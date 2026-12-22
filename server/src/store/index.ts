@@ -8,5 +8,12 @@ export async function createStore(mongodbUri?: string): Promise<Store> {
 }
 
 export { MemoryStore };
-export type { Store, OrderRecord, OrderStatus } from './types.js';
+export type {
+  Store,
+  OrderRecord,
+  OrderStatus,
+  SubscriptionCharge,
+  SubscriptionRecord,
+  SubscriptionStatus,
+} from './types.js';
 export { canTransition } from './types.js';

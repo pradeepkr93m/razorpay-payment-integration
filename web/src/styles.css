@@ -344,3 +344,7 @@ input[type='radio'] {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   word-break: break-all;
 }
+
+.subscribe {
+  margin-top: 20px;
+}

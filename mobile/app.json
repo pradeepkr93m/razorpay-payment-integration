@@ -1,0 +1,63 @@
+{
+  "expo": {
+    "name": "Razorpay Payments",
+    "slug": "razorpay-payments-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "io.github.pradeepkr93m.razorpaypayments",
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": [
+          "tez",
+          "phonepe",
+          "paytmmp",
+          "credpay",
+          "mobikwik",
+          "in.fampay.app",
+          "bhim",
+          "amazonpay",
+          "navi",
+          "kiwi",
+          "payzapp",
+          "jupiter",
+          "omnicard",
+          "icici",
+          "popclubapp",
+          "sbiyono",
+          "myjio",
+          "slice-upi",
+          "bobupi",
+          "shriramone",
+          "indusmobile",
+          "kotakbank",
+          "snapmint",
+          "freecharge",
+          "navipay",
+          "whatsapp-consumer",
+          "postpe",
+          "super",
+          "lxme",
+          "scapia",
+          "curieapp"
+        ]
+      }
+    },
+    "android": {
+      "package": "io.github.pradeepkr93m.razorpaypayments",
+      "permissions": ["android.permission.INTERNET"]
+    },
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "enableMinifyInReleaseBuilds": true,
+            "extraProguardRules": "-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }\n-keepattributes JavascriptInterface\n-keepattributes *Annotation*\n-dontwarn com.razorpay.**\n-keep class com.razorpay.** {*;}\n-optimizations !method/inlining/*\n-keepclasseswithmembers class * { public void onPayment*(...); }"
+          }
+        }
+      ]
+    ]
+  }
+}

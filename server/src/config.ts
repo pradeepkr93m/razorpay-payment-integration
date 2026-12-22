@@ -7,6 +7,7 @@ const envSchema = z.object({
   RAZORPAY_KEY_ID: z.string().trim().default(''),
   RAZORPAY_KEY_SECRET: z.string().trim().default(''),
   RAZORPAY_WEBHOOK_SECRET: z.string().trim().default(''),
+  RAZORPAY_PLAN_ID: z.string().trim().default(''),
   MONGODB_URI: z.string().trim().optional(),
 });
 
@@ -18,8 +19,12 @@ export interface AppConfig {
     keyId: string;
     keySecret: string;
     webhookSecret: string;
+    /** Plan that new subscriptions use, from `npm run plan:create -w server`. */
+    planId: string;
     /** true when both API keys are present */
     configured: boolean;
+    /** Names (never values) of the API key variables that are not set. */
+    missing: string[];
   };
   mongodbUri?: string;
 }
@@ -41,6 +46,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error('RAZORPAY_KEY_ID must be a test key starting with rzp_test_.');
   }
 
+  const missing = (['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET'] as const).filter((name) => !parsed[name]);
+
   return {
     port: parsed.PORT,
     corsOrigins: parsed.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean),
@@ -49,7 +56,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       keyId,
       keySecret: parsed.RAZORPAY_KEY_SECRET,
       webhookSecret: parsed.RAZORPAY_WEBHOOK_SECRET,
-      configured: Boolean(keyId && parsed.RAZORPAY_KEY_SECRET),
+      planId: parsed.RAZORPAY_PLAN_ID,
+      configured: missing.length === 0,
+      missing,
     },
     mongodbUri: parsed.MONGODB_URI || undefined,
   };

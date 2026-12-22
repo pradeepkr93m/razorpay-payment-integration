@@ -2,7 +2,7 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
-import type { PaymentGateway } from '../src/gateway.js';
+import { GatewayError, type GatewayErrorKind, type PaymentGateway } from '../src/gateway.js';
 import { hmacSha256Hex } from '../src/signature.js';
 import { MemoryStore } from '../src/store/index.js';
 
@@ -21,6 +21,17 @@ const fakeGateway: PaymentGateway = {
   async createOrder(params) {
     seq += 1;
     return { id: `order_fake${seq}`, amount: params.amount, currency: params.currency, receipt: params.receipt, status: 'created' };
+  },
+  async fetchOrderPayments() {
+    return [
+      { id: 'pay_fake1', status: 'captured', method: 'card', amount: 4900, currency: 'INR', errorDescription: null },
+    ];
+  },
+  async createPlan() {
+    return 'plan_fake1';
+  },
+  async createSubscription(params) {
+    return { subscriptionId: 'sub_fake1', status: 'created', shortUrl: 'https://rzp.io/i/x', totalCount: params.totalCount };
   },
 };
 
@@ -76,11 +87,43 @@ describe('POST /api/orders', () => {
     expect((await store.getOrder(res.body.orderId))?.status).toBe('created');
   });
 
-  it('answers 503 with a clear message when keys are missing', async () => {
-    const app = createApp({ config: loadConfig({}), store: new MemoryStore(), logger: silent });
+  it('answers 500 and logs only the variable name when a key is missing', async () => {
+    const logged: string[] = [];
+    const app = createApp({
+      config: loadConfig({ RAZORPAY_KEY_SECRET: KEY_SECRET }),
+      store: new MemoryStore(),
+      logger: { ...silent, error: (...args: unknown[]) => void logged.push(args.join(' ')) },
+    });
     const res = await request(app).post('/api/orders').send({ productId: 'coffee' });
-    expect(res.status).toBe(503);
-    expect(res.body.error).toMatch(/test keys/);
+    expect(res.status).toBe(500);
+    expect(res.body.error).toBe('payment provider misconfigured');
+    expect(logged.join()).toContain('RAZORPAY_KEY_ID');
+    expect(logged.join()).not.toContain(KEY_SECRET);
+  });
+
+  it.each<[GatewayErrorKind, number, RegExp]>([
+    ['bad_request', 400, /^reason from Razorpay$/],
+    ['misconfigured', 500, /^payment provider misconfigured$/],
+    ['unavailable', 503, /unavailable/],
+    ['invalid_response', 502, /could not process/],
+    ['rejected', 502, /could not process/],
+  ])('maps a %s gateway error to %i', async (kind, status, message) => {
+    const gateway: PaymentGateway = {
+      ...fakeGateway,
+      createOrder: async () => {
+        throw new GatewayError(kind, 'reason from Razorpay');
+      },
+    };
+    const app = createApp({ config, store: new MemoryStore(), gateway, logger: silent });
+    const res = await request(app).post('/api/orders').send({ productId: 'coffee' });
+    expect(res.status).toBe(status);
+    expect(res.body.error).toMatch(message);
+  });
+
+  it('answers 400 to malformed JSON', async () => {
+    const { app } = setup();
+    const res = await request(app).post('/api/orders').set('content-type', 'application/json').send('{oops');
+    expect(res.status).toBe(400);
   });
 
   it('rejects unknown products', async () => {
@@ -124,6 +167,31 @@ describe('POST /api/payments/verify', () => {
     expect((await ctx.store.getOrder(orderId))?.status).toBe('created');
   });
 
+  it('accepts a repeated request but still rejects a tampered one once paid', async () => {
+    const good = {
+      razorpay_order_id: orderId,
+      razorpay_payment_id: 'pay_ok1',
+      razorpay_signature: hmacSha256Hex(`${orderId}|pay_ok1`, KEY_SECRET),
+    };
+    await request(ctx.app).post('/api/payments/verify').send(good);
+    const first = await ctx.store.getOrder(orderId);
+
+    const repeat = await request(ctx.app).post('/api/payments/verify').send(good);
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.verified).toBe(true);
+    expect(await ctx.store.getOrder(orderId)).toEqual(first);
+
+    const tampered = await request(ctx.app)
+      .post('/api/payments/verify')
+      .send({ ...good, razorpay_signature: hmacSha256Hex(`${orderId}|pay_ok1`, 'wrong_secret') });
+    expect(tampered.status).toBe(400);
+  });
+
+  it('rejects a request with a missing field', async () => {
+    const res = await request(ctx.app).post('/api/payments/verify').send({ razorpay_order_id: orderId });
+    expect(res.status).toBe(400);
+  });
+
   it('rejects orders this server never created', async () => {
     const res = await request(ctx.app)
       .post('/api/payments/verify')
@@ -133,6 +201,23 @@ describe('POST /api/payments/verify', () => {
         razorpay_signature: hmacSha256Hex('order_unknown|pay_ok1', KEY_SECRET),
       });
     expect(res.status).toBe(404);
+  });
+});
+
+describe('GET /api/order-status/:orderId', () => {
+  it('returns the payments Razorpay reports without marking the order paid', async () => {
+    const { app, store } = setup();
+    const { orderId } = (await request(app).post('/api/orders').send({ productId: 'coffee' })).body;
+    const res = await request(app).get(`/api/order-status/${orderId}`);
+    expect(res.status).toBe(200);
+    expect(res.body.payments).toHaveLength(1);
+    expect(res.body.payments[0].status).toBe('captured');
+    expect((await store.getOrder(orderId))?.status).toBe('created');
+  });
+
+  it('answers 404 for an order this server never created', async () => {
+    const { app } = setup();
+    expect((await request(app).get('/api/order-status/order_unknown')).status).toBe(404);
   });
 });
 
@@ -185,13 +270,13 @@ describe('POST /api/webhooks/razorpay', () => {
     expect((await ctx.store.getOrder(orderId))?.status).toBe('created');
   });
 
-  it('answers 503 when no webhook secret is configured', async () => {
+  it('answers 500 when no webhook secret is configured', async () => {
     const app = createApp({
       config: loadConfig({ RAZORPAY_KEY_ID: 'rzp_test_x', RAZORPAY_KEY_SECRET: 'y' }),
       store: new MemoryStore(),
       logger: silent,
     });
     const res = await sendWebhook(app, paymentEvent('payment.captured', 'order_x', 1), 'evt_z');
-    expect(res.status).toBe(503);
+    expect(res.status).toBe(500);
   });
 });

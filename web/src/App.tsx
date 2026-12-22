@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, formatAmount, type OrderView, type Product, type PublicConfig } from './api';
+import { api, formatAmount, nullIfGone, type CreatedOrder, type OrderView, type Product, type PublicConfig } from './api';
 import { applePayAvailableOnDevice, displayConfigFor, METHODS, UPI_FLOWS, type MethodId, type UpiFlow } from './methods';
+import { Subscribe } from './Subscribe';
 import { loadCheckout, type CheckoutFailure, type RazorpayInstance } from './razorpay';
 
 type Result =
@@ -18,6 +19,9 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<Result | null>(null);
   const rzpRef = useRef<RazorpayInstance | null>(null);
+  // The last unpaid order. Trying again reuses it, so one purchase is one
+  // Razorpay order and cannot be paid twice.
+  const unpaidRef = useRef<{ productId: string; order: CreatedOrder } | null>(null);
 
   useEffect(() => {
     api.config().then(setConfig, (e: Error) => setLoadError(e.message));
@@ -26,12 +30,33 @@ export function App() {
   const product: Product | undefined = config?.products.find((p) => p.id === productId);
   const applePayOnDevice = applePayAvailableOnDevice();
 
+  function showPaid(order: OrderView) {
+    unpaidRef.current = null;
+    setResult({ kind: 'success', order });
+  }
+
   async function pay() {
     if (!config || !product) return;
     setError(null);
     setBusy(true);
     try {
-      const [order] = await Promise.all([api.createOrder(product.id), loadCheckout()]);
+      const unpaid = unpaidRef.current;
+      let order: CreatedOrder | null = null;
+      if (unpaid?.productId === product.id) {
+        // null when the server no longer knows it, e.g. a restart with the memory store.
+        const current = await api.order(unpaid.order.orderId).catch(nullIfGone);
+        if (current?.status === 'paid') {
+          // A webhook confirmed the earlier attempt in the meantime.
+          setBusy(false);
+          showPaid(current);
+          return;
+        }
+        if (current) order = unpaid.order;
+      }
+      order ??= await api.createOrder(product.id);
+      unpaidRef.current = { productId: product.id, order };
+
+      await loadCheckout();
       const Razorpay = window.Razorpay;
       if (!Razorpay) throw new Error('Razorpay Checkout did not load');
 
@@ -43,7 +68,7 @@ export function App() {
         name: order.merchantName,
         description: order.description,
         order_id: order.orderId,
-        notes: { productId: product.id, selectedMethod: method },
+        notes: { order_id: order.receipt, productId: product.id, selectedMethod: method },
         theme: { color: '#155eef' },
         config: displayConfigFor(method, upiFlow),
         // Surface the first failure in our own UI instead of retrying inside the modal.
@@ -53,7 +78,7 @@ export function App() {
           // The browser's word is not proof of payment: the server checks the signature.
           api
             .verify(response)
-            .then(({ order: verified }) => setResult({ kind: 'success', order: verified }))
+            .then(({ order: verified }) => showPaid(verified))
             .catch((e: Error) => setResult({ kind: 'failed', reason: `Payment could not be verified: ${e.message}` }))
             .finally(() => setBusy(false));
         },
@@ -85,7 +110,7 @@ export function App() {
       rzp.open();
     } catch (e) {
       setBusy(false);
-      setError((e as Error).message);
+      setError(`Could not start the payment: ${(e as Error).message}`);
     }
   }
 
@@ -205,6 +230,8 @@ export function App() {
           </>
         )}
       </main>
+
+      {!result && config?.configured && config.subscriptionPlan && <Subscribe plan={config.subscriptionPlan} />}
     </div>
   );
 }
