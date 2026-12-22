@@ -49,6 +49,22 @@ export interface CheckoutOptions {
   modal?: { ondismiss?: () => void; escape?: boolean; confirm_close?: boolean };
 }
 
+/** For a subscription, the plan sets the amount. */
+export interface SubscriptionCheckoutOptions
+  extends Omit<CheckoutOptions, 'amount' | 'currency' | 'order_id' | 'handler' | 'config'> {
+  subscription_id: string;
+  handler: (response: {
+    razorpay_payment_id: string;
+    razorpay_subscription_id: string;
+    razorpay_signature: string;
+  }) => void;
+}
+
+export interface RazorpayConstructor {
+  new (options: CheckoutOptions): RazorpayInstance;
+  new (options: SubscriptionCheckoutOptions): RazorpayInstance;
+}
+
 export interface RazorpayInstance {
   open(): void;
   close(): void;
@@ -57,7 +73,7 @@ export interface RazorpayInstance {
 
 declare global {
   interface Window {
-    Razorpay?: new (options: CheckoutOptions) => RazorpayInstance;
+    Razorpay?: RazorpayConstructor;
     ApplePaySession?: { canMakePayments(): boolean };
   }
 }

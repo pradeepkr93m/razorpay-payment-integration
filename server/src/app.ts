@@ -8,15 +8,16 @@ import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import type { AppConfig } from './config.js';
-import { findProduct, products } from './catalog.js';
-import type { PaymentGateway } from './gateway.js';
+import { findProduct, products, proPlan } from './catalog.js';
+import { GatewayError, type PaymentGateway } from './gateway.js';
 import { verifyPaymentSignature, verifyWebhookSignature } from './signature.js';
 import { canTransition, type OrderRecord, type OrderStatus, type Store } from './store/index.js';
+import { handleSubscriptionEvent, registerSubscriptionRoutes, subscriptionEntity } from './subscriptions.js';
 
 export interface AppDeps {
   config: AppConfig;
   store: Store;
-  /** Absent when no test keys are configured; order creation then returns 503. */
+  /** Absent when no test keys are configured; payment routes then answer 500. */
   gateway?: PaymentGateway;
   /** Directory with the built frontend to serve in production (optional). */
   webDist?: string;
@@ -24,6 +25,10 @@ export interface AppDeps {
   wellKnownDir?: string;
   logger?: Pick<Console, 'info' | 'warn' | 'error'>;
 }
+
+/** Razorpay's minimum order amount, in the smallest currency unit. */
+const MIN_AMOUNT = 100;
+const MISCONFIGURED = { error: 'payment provider misconfigured' };
 
 const createOrderBody = z.object({ productId: z.string().min(1).max(64) });
 
@@ -36,6 +41,8 @@ const verifyBody = z.object({
 /** Fields of a webhook payload this app reads. Everything else is ignored. */
 const webhookBody = z.object({
   event: z.string(),
+  /** Unix seconds at which Razorpay raised the event. */
+  created_at: z.number().optional(),
   payload: z
     .object({
       payment: z
@@ -56,6 +63,7 @@ const webhookBody = z.object({
       order: z
         .object({ entity: z.object({ id: z.string(), amount_paid: z.number().optional() }).passthrough() })
         .optional(),
+      subscription: z.object({ entity: subscriptionEntity }).optional(),
     })
     .passthrough(),
 });
@@ -117,7 +125,8 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
       try {
         const secret = config.razorpay.webhookSecret;
         if (!secret) {
-          res.status(503).json({ error: 'Webhook secret is not configured' });
+          logger.error('[config] payment provider misconfigured, missing: RAZORPAY_WEBHOOK_SECRET');
+          res.status(500).json(MISCONFIGURED);
           return;
         }
         const raw: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
@@ -175,12 +184,25 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
       merchantName: config.merchantName,
       store: store.kind,
       products,
+      // Offered only when a Razorpay plan exists for it.
+      subscriptionPlan: config.razorpay.planId ? proPlan : null,
     });
   });
 
-  const orderLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
+  // Refuse the payment routes outright without keys. Logs variable names only.
+  const requireRazorpay = (_req: Request, res: Response, next: NextFunction) => {
+    if (gateway && config.razorpay.configured) {
+      next();
+      return;
+    }
+    logger.error(`[config] payment provider misconfigured, missing: ${config.razorpay.missing.join(', ') || 'gateway'}`);
+    res.status(500).json(MISCONFIGURED);
+  };
 
-  app.post('/api/orders', orderLimiter, async (req, res, next) => {
+  const orderLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
+  const statusLimiter = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
+
+  app.post('/api/orders', orderLimiter, requireRazorpay, async (req, res, next) => {
     try {
       const body = createOrderBody.safeParse(req.body);
       if (!body.success) {
@@ -192,19 +214,17 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
         res.status(404).json({ error: 'Unknown product' });
         return;
       }
-      if (!gateway) {
-        res.status(503).json({
-          error: 'Razorpay test keys are not configured. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET to server/.env.',
-        });
+      if (!Number.isInteger(product.amount) || product.amount < MIN_AMOUNT) {
+        res.status(400).json({ error: `amount must be an integer of at least ${MIN_AMOUNT} (smallest currency unit)` });
         return;
       }
 
       const receipt = `rcpt_${randomUUID().replaceAll('-', '').slice(0, 30)}`;
-      const order = await gateway.createOrder({
+      const order = await gateway!.createOrder({
         amount: product.amount,
         currency: product.currency,
         receipt,
-        notes: { productId: product.id },
+        notes: { order_id: receipt, productId: product.id },
       });
 
       const now = new Date();
@@ -221,6 +241,7 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
 
       res.status(201).json({
         orderId: order.id,
+        receipt,
         amount: order.amount,
         currency: order.currency,
         keyId: config.razorpay.keyId,
@@ -245,7 +266,26 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
     }
   });
 
-  app.post('/api/payments/verify', async (req, res, next) => {
+  /*
+   * Fallback for when the browser closed before the checkout callback ran: asks
+   * Razorpay for the order's payments. Read-only; an order is marked paid only
+   * by a verified checkout signature or a signed webhook.
+   */
+  app.get('/api/order-status/:orderId', statusLimiter, requireRazorpay, async (req, res, next) => {
+    try {
+      const order = await store.getOrder(String(req.params.orderId));
+      if (!order) {
+        res.status(404).json({ error: 'Order not found' });
+        return;
+      }
+      const payments = await gateway!.fetchOrderPayments(order.orderId);
+      res.json({ orderId: order.orderId, status: order.status, payments });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/payments/verify', requireRazorpay, async (req, res, next) => {
     try {
       const body = verifyBody.safeParse(req.body);
       if (!body.success) {
@@ -274,6 +314,13 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
         return;
       }
 
+      // Repeat of a request already handled. Checked only after the signature, so
+      // a tampered request is still rejected on a paid order.
+      if (order.status === 'paid' && order.verifiedAt) {
+        res.json({ verified: true, order: publicOrder(order) });
+        return;
+      }
+
       const patch: Partial<OrderRecord> = { verifiedAt: new Date(), paymentId: razorpay_payment_id };
       if (canTransition(order.status, 'paid')) patch.status = 'paid';
       const updated = await store.updateOrder(order.orderId, patch);
@@ -281,6 +328,15 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
     } catch (err) {
       next(err);
     }
+  });
+
+  registerSubscriptionRoutes(app, {
+    config,
+    store,
+    gateway,
+    logger,
+    requireRazorpay,
+    misconfigured: MISCONFIGURED,
   });
 
   if (webDist && existsSync(path.join(webDist, 'index.html'))) {
@@ -294,16 +350,37 @@ export function createApp({ config, store, gateway, webDist, wellKnownDir, logge
     res.status(404).json({ error: 'Not found' });
   });
 
-  // Never leak stack traces or gateway errors (which may echo request data).
+  // Never leak stack traces. Of Razorpay's errors, only a 400's description is
+  // returned: it tells the caller what to fix. The rest are logged.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    const status = (err as { statusCode?: number }).statusCode;
-    logger.error('[error]', err instanceof Error ? err.message : err);
-    if (status === 401) {
-      res.status(502).json({ error: 'Razorpay rejected the API keys (401). Check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.' });
-      return;
+    if (err instanceof GatewayError) {
+      logger.error(`[razorpay] ${err.kind} ${err.code ?? ''}: ${err.message}`);
+      switch (err.kind) {
+        case 'bad_request':
+          res.status(400).json({ error: err.message });
+          return;
+        case 'misconfigured':
+          logger.error('[config] Razorpay rejected the API keys: check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET');
+          res.status(500).json(MISCONFIGURED);
+          return;
+        case 'invalid_plan':
+          logger.error('[config] Razorpay does not know this plan: check RAZORPAY_PLAN_ID');
+          res.status(500).json(MISCONFIGURED);
+          return;
+        case 'unavailable':
+          res.status(503).json({ error: 'The payment provider is unavailable. Please try again shortly.' });
+          return;
+        case 'invalid_response':
+        case 'rejected':
+          res.status(502).json({ error: 'The payment provider could not process the request' });
+          return;
+      }
     }
+    logger.error('[error]', err instanceof Error ? err.message : err);
+    // Errors raised by Express itself, such as malformed JSON or an oversized body.
+    const status = (err as { statusCode?: number }).statusCode;
     if (status && status >= 400 && status < 500) {
-      res.status(502).json({ error: 'The payment gateway rejected the request' });
+      res.status(status).json({ error: 'Invalid request' });
       return;
     }
     res.status(500).json({ error: 'Internal server error' });
@@ -318,6 +395,19 @@ async function handleWebhookEvent(
   logger: Pick<Console, 'info' | 'warn' | 'error'>,
 ): Promise<void> {
   const payment = event.payload.payment?.entity;
+  if (event.event.startsWith('subscription.')) {
+    await handleSubscriptionEvent(
+      {
+        event: event.event,
+        createdAt: event.created_at ?? Math.floor(Date.now() / 1000),
+        subscription: event.payload.subscription?.entity,
+        payment,
+      },
+      store,
+      logger,
+    );
+    return;
+  }
   const orderId = payment?.order_id ?? event.payload.order?.entity.id;
   if (!orderId) {
     logger.info(`[webhook] ${event.event} has no order id, ignored`);
